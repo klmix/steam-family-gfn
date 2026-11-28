@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Family → GeForce NOW
 // @namespace    https://github.com/klmix/steam-family-gfn
-// @version      1.2.0
+// @version      1.3.0
 // @description  Reads the games shared with you through Steam Families and adds them to your GeForce NOW library.
 // @author       klmix
 // @license      MIT
@@ -15,6 +15,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      api.steampowered.com
+// @connect      static.nvidiagrid.net
 // ==/UserScript==
 
 (function () {
@@ -26,6 +27,8 @@
   const KEY_META = 'sfgfn_meta';
   const KEY_RESULTS = 'sfgfn_results';
   const KEY_PREFETCH = 'sfgfn_prefetch';
+  const KEY_PUBLIC = 'sfgfn_publiclist';
+  const PUBLIC_LIST_URL = 'https://static.nvidiagrid.net/supported-public-game-list/locales/gfnpc-en-US.json';
 
   function onReady(fn) {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
@@ -440,6 +443,28 @@
       return owned;
     }
 
+    function loadPublicList() {
+      return new Promise((resolve, reject) => {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url: PUBLIC_LIST_URL,
+          onload: (r) => {
+            let arr = null;
+            try { arr = JSON.parse(r.responseText); } catch (_) {}
+            if (r.status !== 200 || !Array.isArray(arr)) return reject(new Error('HTTP ' + r.status));
+            const byAppId = new Map();
+            for (const e of arr) {
+              const m = String(e.steamUrl || '').match(/\/app\/(\d+)/);
+              if (m && String(e.store || '').toLowerCase() === 'steam') byAppId.set(Number(m[1]), { id: String(e.id), title: e.title });
+            }
+            if (!byAppId.size) return reject(new Error('list had no Steam games'));
+            resolve(byAppId);
+          },
+          onerror: () => reject(new Error('network error')),
+        });
+      });
+    }
+
     function ownedMatch(owned, game, prev) {
       if (!owned) return null;
       if (game.appid && owned.appids.has(game.appid)) return 'appid';
@@ -496,6 +521,10 @@
       prefetchBox.checked = GM_getValue(KEY_PREFETCH, true);
       prefetchBox.addEventListener('change', () => GM_setValue(KEY_PREFETCH, prefetchBox.checked));
       const prefetch = el('label', {}, prefetchBox, 'Read my GFN library first (fewer requests)');
+      const publicBox = el('input', { type: 'checkbox' });
+      publicBox.checked = GM_getValue(KEY_PUBLIC, true);
+      publicBox.addEventListener('change', () => GM_setValue(KEY_PUBLIC, publicBox.checked));
+      const publicOpt = el('label', {}, publicBox, "Skip games not on NVIDIA's public GFN list");
       const exp = el('button', {}, 'Export report');
       const imp = el('button', {}, 'Paste list…');
       const ta = el('textarea', { placeholder: 'Paste the downloaded JSON, or one game name per line', style: 'display:none' });
@@ -506,6 +535,7 @@
         sess,
         info,
         el('div', { class: 'row' }, dry, go, stop),
+        publicOpt,
         prefetch,
         retry,
         bar,
@@ -585,6 +615,20 @@
         const alreadyDone = recheck ? 0 : list.filter((g) => res[keyOf(g)] && ['added', 'owned'].includes(res[keyOf(g)].state)).length;
         line(`${dryRun ? 'Dry run' : 'Adding'}: ${list.length} games` + (alreadyDone ? ` · skipping ${alreadyDone} already in your library from earlier runs` : ''), 'muted');
 
+        let pub = null;
+        if (publicBox.checked) {
+          try {
+            pub = await loadPublicList();
+            const onList = list.filter((g) => g.appid && pub.has(g.appid)).length;
+            const named = list.filter((g) => !g.appid).length;
+            line(`NVIDIA's public list: ${onList} of your ${list.length - named} games are on GeForce NOW (1 request).`, 'ok');
+          } catch (e) {
+            pub = null;
+            line(`Could not load NVIDIA's public list (${e.message || e}). Searching every game instead.`, 'warn');
+          }
+        }
+        const direct = { agree: 0, disagree: 0, on: false };
+
         let owned = null;
         if (prefetchBox.checked) {
           line('Reading your GeForce NOW library…', 'muted');
@@ -613,35 +657,72 @@
             counts.library++;
             continue;
           }
-          if (!recheck && !dryRun && prev && prev.state === 'missing') { counts.skipped++; continue; }
+          const pubEntry = pub && g.appid ? pub.get(g.appid) : null;
+          if (pub && g.appid && !pubEntry) {
+            res[k] = { state: 'missing', how: 'public-list', at: Date.now() };
+            counts.missing++;
+            counts.publicSkip = (counts.publicSkip || 0) + 1;
+            continue;
+          }
+          const missingBefore = prev && prev.state === 'missing';
+          if (!recheck && !dryRun && missingBefore && !pubEntry) { counts.skipped++; continue; }
 
           try {
-            const m = await findOnGfn(g);
-            if (!m) {
-              res[k] = { state: 'missing', at: Date.now() };
-              counts.missing++;
-              line(`✗ ${g.name} – not on GeForce NOW (Steam)`, 'muted');
-            } else {
-              const status = m.variant.gfn && m.variant.gfn.library && m.variant.gfn.library.status;
-              const base = { gfnTitle: m.app.title, variantId: m.variant.id, how: m.how, at: Date.now() };
-              if (status && status !== 'NOT_OWNED') {
+            if (direct.on && pubEntry) {
+              const base = { gfnTitle: pubEntry.title, variantId: pubEntry.id, how: 'public-list id', at: Date.now() };
+              if (owned && owned.variantIds.has(pubEntry.id)) {
                 res[k] = { state: 'owned', ...base };
                 counts.owned++;
-                line(`✓ ${g.name} – already in library`, 'ok');
               } else if (dryRun) {
                 counts.wouldAdd++;
-                line(`+ ${g.name} → "${m.app.title}" (match by ${m.how})`, 'warn');
+                line(`+ ${g.name} → "${pubEntry.title}" (public list)`, 'warn');
               } else {
-                await gqlPost(known.addMutation, { cmsId: m.variant.id, locale: session.locale || 'en_US' });
+                await gqlPost(known.addMutation, { cmsId: pubEntry.id, locale: session.locale || 'en_US' });
                 res[k] = { state: 'added', ...base };
                 counts.added++;
                 line(`+ ${g.name} – added`, 'ok');
+              }
+            } else {
+              const m = await findOnGfn(g);
+              if (!m) {
+                res[k] = { state: 'missing', at: Date.now() };
+                counts.missing++;
+                line(`✗ ${g.name} – not on GeForce NOW (Steam)`, 'muted');
+              } else {
+                if (pubEntry && m.how === 'appid' && !direct.on) {
+                  if (String(m.variant.id) === pubEntry.id) direct.agree++;
+                  else direct.disagree++;
+                  if (direct.agree >= 2 && !direct.disagree) {
+                    direct.on = true;
+                    line("NVIDIA's list uses the same game IDs as GeForce NOW, so the remaining games are added directly.", 'ok');
+                  }
+                }
+                const status = m.variant.gfn && m.variant.gfn.library && m.variant.gfn.library.status;
+                const base = { gfnTitle: m.app.title, variantId: m.variant.id, how: m.how, at: Date.now() };
+                if (status && status !== 'NOT_OWNED') {
+                  res[k] = { state: 'owned', ...base };
+                  counts.owned++;
+                  line(`✓ ${g.name} – already in library`, 'ok');
+                } else if (dryRun) {
+                  counts.wouldAdd++;
+                  line(`+ ${g.name} → "${m.app.title}" (match by ${m.how})`, 'warn');
+                } else {
+                  await gqlPost(known.addMutation, { cmsId: m.variant.id, locale: session.locale || 'en_US' });
+                  res[k] = { state: 'added', ...base };
+                  counts.added++;
+                  line(`+ ${g.name} – added`, 'ok');
+                }
               }
             }
           } catch (e) {
             res[k] = { state: 'error', error: String(e.message || e), at: Date.now() };
             counts.error++;
             line(`! ${g.name} – ${e.message || e}`, 'err');
+            if (direct.on && pubEntry && /mutation failed/.test(String(e.message))) {
+              direct.on = false;
+              direct.disagree++;
+              line('Adding directly by public-list ID failed, so the script is back to searching each game.', 'warn');
+            }
             if (/reload the page/.test(String(e.message))) { stopFlag = true; }
           }
           GM_setValue(KEY_RESULTS, res);
@@ -654,6 +735,7 @@
             : `Done. Added ${counts.added}, already in library ${counts.owned}, not on GFN ${counts.missing}, errors ${counts.error}, skipped ${counts.skipped}.`,
           'ok'
         );
+        if (counts.publicSkip) line(`${counts.publicSkip} games aren't on NVIDIA's public list and were skipped without any GFN request.`, 'muted');
         if (counts.library) line(`${counts.library} of those were already in your GFN library and were skipped without searching.`, 'muted');
         if (counts.error) line(`${counts.error} game(s) hit errors. Run it again later to retry only those.`, 'warn');
         if (!dryRun && counts.added) line('Reload GeForce NOW to see the new games in your library.', 'muted');
