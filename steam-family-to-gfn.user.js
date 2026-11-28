@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam Family → GeForce NOW
 // @namespace    https://github.com/klmix/steam-family-gfn
-// @version      1.1.0
+// @version      1.2.0
 // @description  Reads the games shared with you through Steam Families and adds them to your GeForce NOW library.
 // @author       klmix
 // @license      MIT
@@ -25,6 +25,7 @@
   const KEY_GAMES = 'sfgfn_games';
   const KEY_META = 'sfgfn_meta';
   const KEY_RESULTS = 'sfgfn_results';
+  const KEY_PREFETCH = 'sfgfn_prefetch';
 
   function onReady(fn) {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
@@ -227,6 +228,7 @@
 
     const known = {
       searchHash: 'ea1b5e417c95ceb5c7d6a65aa4613a417ed80b1a8d6a8c26b6953846da1fc513',
+      listHash: '5ae1cfe2e04debdcd81279b5559313abab7d9cfa3ac9d9c048e969b3d445dcb9',
       appDataHash: 'cf8b620dfd03617017ba7c858cee65197e1ace5180e41be194b39227227ced63',
       addMutation:
         'mutation AddOwnedVariant($cmsId: String!, $locale: String!) {\n  addOwnedVariant(language: $locale, variantId: $cmsId) {\n    app {\n      id\n    }\n  }\n}',
@@ -289,7 +291,9 @@
         const m1 = t.match(/AppsWithSearch:"([0-9a-f]{64})"/);
         const m2 = t.match(/AppDataForAppId:"([0-9a-f]{64})"/);
         const m3 = t.match(/AddOwnedVariant:"(mutation AddOwnedVariant[^"]*)"/);
+        const m4 = t.match(/AppsWithoutSearch:"([0-9a-f]{64})"/);
         if (m1) known.searchHash = m1[1];
+        if (m4) known.listHash = m4[1];
         if (m2) known.appDataHash = m2[1];
         if (m3) known.addMutation = JSON.parse('"' + m3[1] + '"');
       } catch (_) {}
@@ -385,6 +389,64 @@
       const m = String(v.storeUrl || '').match(/\/app\/(\d+)/);
       return m ? Number(m[1]) : null;
     };
+    const isOwnedVariant = (v) => {
+      const s = v && v.gfn && v.gfn.library && v.gfn.library.status;
+      return !!s && s !== 'NOT_OWNED';
+    };
+
+    async function fetchOwnedLibrary(progress) {
+      const apps = [];
+      let cursor = '';
+      let requests = 0;
+      for (let page = 0; page < 50; page++) {
+        const d = await gqlGet('apps', known.listHash, {
+          vpcId: session.vpcId || 'GFN-PC',
+          locale: session.locale || 'en_US',
+          sortString: 'itemMetadata.relevance:DESC,sortName:ASC',
+          fetchCount: 100,
+          cursor,
+          filters: { variants: { gfn: { library: { status: { notEquals: 'NOT_OWNED' } } } } },
+        });
+        requests++;
+        const a = d && d.apps;
+        const items = (a && a.items) || [];
+        apps.push(...items);
+        if (progress) progress(apps.length, a && a.pageInfo && a.pageInfo.totalCount);
+        if (!items.length || !a.pageInfo || !a.pageInfo.hasNextPage || !a.pageInfo.endCursor) break;
+        cursor = a.pageInfo.endCursor;
+        await sleep(pace.delay);
+      }
+
+      const owned = { appids: new Set(), titles: new Set(), variantIds: new Set(), count: 0, requests };
+      const steamOwnedApps = apps.filter((app) => steamVariants(app).some(isOwnedVariant));
+      owned.count = steamOwnedApps.length;
+      for (const app of steamOwnedApps) {
+        owned.titles.add(normTitle(app.title));
+        for (const v of steamVariants(app)) if (isOwnedVariant(v)) owned.variantIds.add(v.id);
+      }
+
+      const ids = steamOwnedApps.map((a) => a.id);
+      for (let i = 0; i < ids.length; i += 20) {
+        const details = await appData(ids.slice(i, i + 20));
+        owned.requests++;
+        for (const d of details) {
+          for (const v of steamVariants(d)) {
+            const id = steamAppIdOf(v);
+            if (id && owned.variantIds.has(v.id)) owned.appids.add(id);
+          }
+        }
+        await sleep(pace.delay);
+      }
+      return owned;
+    }
+
+    function ownedMatch(owned, game, prev) {
+      if (!owned) return null;
+      if (game.appid && owned.appids.has(game.appid)) return 'appid';
+      if (prev && prev.variantId && owned.variantIds.has(prev.variantId)) return 'variant';
+      if (owned.titles.has(normTitle(game.name))) return 'title';
+      return null;
+    }
 
     async function findOnGfn(game) {
       const terms = [cleanSearchTerm(game.name)];
@@ -430,6 +492,10 @@
       const go = el('button', { class: 'primary' }, 'Add all to library');
       const stop = el('button', {}, 'Stop');
       const retry = el('label', {}, el('input', { type: 'checkbox' }), 'Recheck games already done');
+      const prefetchBox = el('input', { type: 'checkbox' });
+      prefetchBox.checked = GM_getValue(KEY_PREFETCH, true);
+      prefetchBox.addEventListener('change', () => GM_setValue(KEY_PREFETCH, prefetchBox.checked));
+      const prefetch = el('label', {}, prefetchBox, 'Read my GFN library first (fewer requests)');
       const exp = el('button', {}, 'Export report');
       const imp = el('button', {}, 'Paste list…');
       const ta = el('textarea', { placeholder: 'Paste the downloaded JSON, or one game name per line', style: 'display:none' });
@@ -440,6 +506,7 @@
         sess,
         info,
         el('div', { class: 'row' }, dry, go, stop),
+        prefetch,
         retry,
         bar,
         log,
@@ -518,12 +585,34 @@
         const alreadyDone = recheck ? 0 : list.filter((g) => res[keyOf(g)] && ['added', 'owned'].includes(res[keyOf(g)].state)).length;
         line(`${dryRun ? 'Dry run' : 'Adding'}: ${list.length} games` + (alreadyDone ? ` · skipping ${alreadyDone} already in your library from earlier runs` : ''), 'muted');
 
+        let owned = null;
+        if (prefetchBox.checked) {
+          line('Reading your GeForce NOW library…', 'muted');
+          try {
+            owned = await fetchOwnedLibrary((n, total) => {
+              info.textContent = `Reading your GFN library: ${n}${total ? ' / ' + total : ''} games…`;
+            });
+            line(`Your GFN library has ${owned.count} Steam games (read in ${owned.requests} requests).`, 'ok');
+          } catch (e) {
+            owned = null;
+            line(`Could not read your GFN library (${e.message || e}). Checking games one by one instead.`, 'warn');
+          }
+        }
+        counts.library = 0;
+
         for (let i = 0; i < list.length && !stopFlag; i++) {
           const g = list[i];
           const k = keyOf(g);
           bar.firstChild.style.width = ((i + 1) / list.length) * 100 + '%';
           const prev = res[k];
           if (!recheck && prev && ['added', 'owned'].includes(prev.state)) { counts.skipped++; continue; }
+          const via = ownedMatch(owned, g, prev);
+          if (via) {
+            res[k] = { ...(prev || {}), state: 'owned', how: 'library-' + via, at: Date.now() };
+            counts.owned++;
+            counts.library++;
+            continue;
+          }
           if (!recheck && !dryRun && prev && prev.state === 'missing') { counts.skipped++; continue; }
 
           try {
@@ -565,6 +654,7 @@
             : `Done. Added ${counts.added}, already in library ${counts.owned}, not on GFN ${counts.missing}, errors ${counts.error}, skipped ${counts.skipped}.`,
           'ok'
         );
+        if (counts.library) line(`${counts.library} of those were already in your GFN library and were skipped without searching.`, 'muted');
         if (counts.error) line(`${counts.error} game(s) hit errors. Run it again later to retry only those.`, 'warn');
         if (!dryRun && counts.added) line('Reload GeForce NOW to see the new games in your library.', 'muted');
         running = false;
